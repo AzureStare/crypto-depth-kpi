@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+multifactor_depth_suggestions.*
+venv/
+*.csv
