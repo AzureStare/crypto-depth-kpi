@@ -1,7 +1,7 @@
 import pandas as pd
 
 from src.utils.weights import assign_category_weight, DEFAULT_WEIGHT
-from src.utils.mapping import map_depth, map_tier, map_depth_for_dataframe
+from src.utils.mapping import map_depth_for_dataframe
 
 
 def test_assign_category_weight_no_tags():
@@ -30,19 +30,23 @@ def test_assign_category_weight_algorithmic_stablecoin_lower_than_asset_backed()
     assert assign_category_weight(["algorithmic-stablecoin"]) == 0.85
 
 
-def test_map_depth_and_tier_boundaries():
-    # C tier
-    assert map_tier(50) == "C"
-    assert map_depth(50) == "$40,000-$80,000"
-    # B tier lower and upper bounds
-    assert map_tier(100) == "B"
-    assert map_tier(149.9) == "B"
-    # A tier lower and upper bounds
-    assert map_tier(150) == "A"
-    assert map_tier(179.9) == "A"
-    # S tier
-    assert map_tier(180) == "S"
-    assert map_depth(180) == "$2,000,000-$5,000,000"
+def test_formula_driven_static_from_history():
+    df = pd.DataFrame([
+        {"rank": 1, "name": "X", "symbol": "X", "tags": [], "market_cap": 1, "volume_24h": 1_000_000, "price": 10.0, "final_liquidity_score": 180,
+         "avg": 3_000_000.0, "std": 100_000.0},
+    ])
+    out = map_depth_for_dataframe(
+        df,
+        volatility_input=0.08,
+        baseline_volatility=0.03,
+        dampening_factor=4.0,
+        hist_avg_depth_column='avg',
+        hist_std_depth_column='std',
+        hist_k=0.5,
+    )
+    # 静态区间 = 3,000,000 ± 0.5*100,000 → [2,950,000, 3,050,000]
+    assert out.iloc[0]['Static_Depth_USD_Low'] == 2_950_000.0
+    assert out.iloc[0]['Static_Depth_USD_High'] == 3_050_000.0
 
 
 def test_dynamic_adjustment_columns_present():

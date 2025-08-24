@@ -4,3 +4,5 @@ __pycache__/
 multifactor_depth_suggestions.*
 venv/
 *.csv
+.DS_Store
+.cache/

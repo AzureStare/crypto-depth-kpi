@@ -1,92 +1,17 @@
 import math
 import pandas as pd
 
-# 深度区间（美元）对应分层：将最终流动性得分映射到静态名义美元深度
-# 校准规则（步骤零→步骤二）：
-# - S: score ≥ 180 → $2,000,000-$5,000,000
-# - A: 150 ≤ score < 180 → $500,000-$1,000,000
-# - B: 100 ≤ score < 150 → $100,000-$250,000
-# - C: score < 100 → $40,000-$80,000
-DEPTH_BRACKETS = [
-    (180, float('inf'), '$2,000,000-$5,000,000', 'S'),
-    (150, 179.9999, '$500,000-$1,000,000', 'A'),
-    (100, 149.9999, '$100,000-$250,000', 'B'),
-    (float('-inf'), 99.9999, '$40,000-$80,000', 'C'),
-]
 
-def map_depth(score: float) -> str:
-    for low, high, label, _ in DEPTH_BRACKETS:
-        if low <= score <= high:
-            return label
-    return '$20,000-$40,000'
 
-def map_tier(score: float) -> str:
-    for low, high, _, tier in DEPTH_BRACKETS:
-        if low <= score <= high:
-            return tier
-    return 'C'
-
-# 使用 ±2% 名义美元深度进行分层时的美元区间（与静态标签保持一致）
-USD_DEPTH_BRACKETS = [
-    (2000000.0, float('inf'), '$2,000,000-$5,000,000', 'S'),
-    (500000.0, 1000000.0, '$500,000-$1,000,000', 'A'),
-    (100000.0, 250000.0, '$100,000-$250,000', 'B'),
-    (float('-inf'), 100000.0, '$40,000-$80,000', 'C'),
-]
-
-def map_usd_depth_label(depth_usd: float) -> str:
-    """
-    将 CoinGecko ±2% 名义美元深度映射到与静态标签一致的美元区间字符串。
-    """
+def _format_usd_range(low: float, high: float) -> str:
     try:
-        d = float(depth_usd)
+        low_v = float(low)
+        high_v = float(high)
     except (TypeError, ValueError):
-        return '$20,000-$40,000'
-    for low, high, label, _ in USD_DEPTH_BRACKETS:
-        if low <= d <= high:
-            return label
-    # 落在间隙时：按临近上档位就近归类
-    if 250000.0 < d < 500000.0:
-        return '$500,000-$1,000,000'
-    if 80000.0 < d < 100000.0:
-        return '$100,000-$250,000'
-    return '$40,000-$80,000'
-
-def map_usd_depth_tier(depth_usd: float) -> str:
-    """
-    将 CoinGecko ±2% 名义美元深度映射到等级（S/A/B/C）。
-    """
-    try:
-        d = float(depth_usd)
-    except (TypeError, ValueError):
-        return 'C'
-    for low, high, _, tier in USD_DEPTH_BRACKETS:
-        if low <= d <= high:
-            return tier
-    if 250000.0 < d < 500000.0:
-        return 'A'
-    if 80000.0 < d < 100000.0:
-        return 'B'
-    return 'C'
-
-_TIER_ORDER = {'S': 4, 'A': 3, 'B': 2, 'C': 1}
-
-def _pick_conservative_tier(tier_a: str, tier_b: str) -> str:
-    """
-    取更保守（较差）的一档：S>A>B>C。
-    """
-    rank_a = _TIER_ORDER.get(str(tier_a), 1)
-    rank_b = _TIER_ORDER.get(str(tier_b), 1)
-    return tier_a if rank_a <= rank_b else tier_b
-
-def _parse_usd_range_label(label: str) -> tuple:
-    """
-    将形如 "$75,000-$150,000" 的字符串解析为数值下/上限（单位：美元）。
-    """
-    parts = label.replace('$', '').split('-')
-    low = float(parts[0].replace(',', '').strip())
-    high = float(parts[1].replace(',', '').strip())
-    return low, high
+        return '$40,000-$80,000'
+    low_v = max(0.0, low_v)
+    high_v = max(low_v, high_v)
+    return f"${low_v:,.0f}-${high_v:,.0f}"
 
 def map_depth_for_dataframe(
     df: pd.DataFrame,
@@ -97,6 +22,10 @@ def map_depth_for_dataframe(
     # 可选：提供一列包含 CoinGecko ±2% 名义美元深度的数值（聚合后），启用则与评分分层做保守合并
     cg_depth_column: str | None = None,
     combine_mode: str = 'conservative',
+    # 可选：直接用历史均值与标准差给出静态区间（步骤一/二/三）
+    hist_avg_depth_column: str | None = None,
+    hist_std_depth_column: str | None = None,
+    hist_k: float = 0.5,
 ) -> pd.DataFrame:
     """
     将最终得分映射为静态/动态美元深度，并转换为代币数量区间。
@@ -117,49 +46,70 @@ def map_depth_for_dataframe(
     if df.empty:
         return df
 
-    # 基于评分的静态分层与区间（兼容旧行为）
-    df['Suggested_Depth_Range_USD'] = df['final_liquidity_score'].apply(map_depth)
-    df['Depth_Tier'] = df['final_liquidity_score'].apply(map_tier)
+    # 输入兼容：若 *_usd 列不存在但存在旧列名，则创建别名列
+    if 'market_cap_usd' not in df and 'market_cap' in df:
+        df['market_cap_usd'] = df['market_cap']
+    if 'volume_24h_usd' not in df and 'volume_24h' in df:
+        df['volume_24h_usd'] = df['volume_24h']
+    if 'price_usd' not in df and 'price' in df:
+        df['price_usd'] = df['price']
 
-    # 若提供 CoinGecko 深度列，则计算 CG 分层并与评分分层进行合并（默认保守合并）
-    if isinstance(cg_depth_column, str) and cg_depth_column in df.columns:
-        cg_depth_numeric = pd.to_numeric(df[cg_depth_column], errors='coerce')
-        mask_valid = cg_depth_numeric.notnull() & (cg_depth_numeric > 0)
-
-        df['Suggested_Depth_Range_USD_CG'] = ''
-        df['Depth_Tier_CG'] = ''
-        df.loc[mask_valid, 'Suggested_Depth_Range_USD_CG'] = cg_depth_numeric[mask_valid].apply(map_usd_depth_label)
-        df.loc[mask_valid, 'Depth_Tier_CG'] = cg_depth_numeric[mask_valid].apply(map_usd_depth_tier)
-
-        if combine_mode == 'conservative':
-            # 仅当该行存在有效 CG 深度时才进行保守合并；否则保留评分分层
-            final_tiers: list[str] = []
-            final_labels: list[str] = []
-            for i in range(len(df)):
-                t_score = df.at[i, 'Depth_Tier']
-                lbl_score = df.at[i, 'Suggested_Depth_Range_USD']
-                t_cg = df.at[i, 'Depth_Tier_CG']
-                lbl_cg = df.at[i, 'Suggested_Depth_Range_USD_CG']
-                if isinstance(t_cg, str) and t_cg in _TIER_ORDER:
-                    t_final = _pick_conservative_tier(t_score, t_cg)
-                    final_tiers.append(t_final)
-                    final_labels.append(lbl_cg if t_final == t_cg else lbl_score)
-                else:
-                    final_tiers.append(t_score)
-                    final_labels.append(lbl_score)
-            df['Depth_Tier'] = final_tiers
-            df['Suggested_Depth_Range_USD'] = final_labels
-        elif combine_mode == 'prefer_cg':
-            # 仅覆盖存在有效 CG 深度的行
-            df.loc[mask_valid, 'Depth_Tier'] = df.loc[mask_valid, 'Depth_Tier_CG']
-            df.loc[mask_valid, 'Suggested_Depth_Range_USD'] = df.loc[mask_valid, 'Suggested_Depth_Range_USD_CG']
+    # 初始化标签列（将由历史均值/标准差或 CG 数值生成）
+    df['Suggested_Depth_Range_USD'] = ''
 
     # Compute static USD low/high numeric
     static_lows, static_highs = [], []
-    for label in df['Suggested_Depth_Range_USD']:
-        low, high = _parse_usd_range_label(label)
-        static_lows.append(low)
-        static_highs.append(high)
+
+    # 判断是否提供历史均值/标准差列（优先推荐）
+    has_hist_cols = (
+        isinstance(hist_avg_depth_column, str) and hist_avg_depth_column in df.columns and
+        isinstance(hist_std_depth_column, str) and hist_std_depth_column in df.columns
+    )
+
+    if has_hist_cols:
+        avg_series = pd.to_numeric(df[hist_avg_depth_column], errors='coerce')
+        std_series = pd.to_numeric(df[hist_std_depth_column], errors='coerce')
+        for i, (avg_v, std_v) in enumerate(zip(avg_series, std_series)):
+            if pd.notnull(avg_v) and pd.notnull(std_v) and avg_v > 0 and std_v >= 0:
+                low = max(0.0, float(avg_v) - float(hist_k) * float(std_v))
+                high = max(low, float(avg_v) + float(hist_k) * float(std_v))
+                static_lows.append(low)
+                static_highs.append(high)
+                # 使用历史区间覆盖标签
+                df.at[i, 'Suggested_Depth_Range_USD'] = _format_usd_range(low, high)
+            else:
+                # 若无历史数据但有 CG 深度，则用 CG 值作为单点区间
+                v = None
+                if isinstance(cg_depth_column, str) and cg_depth_column in df.columns:
+                    try:
+                        vv = float(df.at[i, cg_depth_column])
+                        v = vv if vv > 0 else None
+                    except Exception:
+                        v = None
+                if v is not None:
+                    low, high = v, v
+                    df.at[i, 'Suggested_Depth_Range_USD'] = _format_usd_range(low, high)
+                else:
+                    # 最后兜底为 0-0
+                    low, high = 0.0, 0.0
+                    df.at[i, 'Suggested_Depth_Range_USD'] = _format_usd_range(low, high)
+                static_lows.append(low)
+                static_highs.append(high)
+    else:
+        # 无历史数据时，若有 CG 深度则用其作为单点区间；否则兜底 0-0
+        if isinstance(cg_depth_column, str) and cg_depth_column in df.columns:
+            vals = pd.to_numeric(df[cg_depth_column], errors='coerce')
+        else:
+            vals = pd.Series([float('nan')]*len(df))
+        for i, v in enumerate(vals):
+            if pd.notnull(v) and v > 0:
+                low, high = float(v), float(v)
+            else:
+                low, high = 0.0, 0.0
+            static_lows.append(low)
+            static_highs.append(high)
+            df.at[i, 'Suggested_Depth_Range_USD'] = _format_usd_range(low, high)
+
     df['Static_Depth_USD_Low'] = static_lows
     df['Static_Depth_USD_High'] = static_highs
 
@@ -179,19 +129,19 @@ def map_depth_for_dataframe(
     df['Dynamic_Suggested_Depth_USD_High'] = df['Static_Depth_USD_High'] * adjustment_factor
 
     # 动态数量区间：单位 = 美元 / 价格
-    df['price'] = pd.to_numeric(df.get('price'), errors='coerce')
-    df['Dynamic_Suggested_Depth_Units_Low'] = df['Dynamic_Suggested_Depth_USD_Low'] / df['price']
-    df['Dynamic_Suggested_Depth_Units_High'] = df['Dynamic_Suggested_Depth_USD_High'] / df['price']
+    df['price_usd'] = pd.to_numeric(df.get('price_usd'), errors='coerce')
+    df['Dynamic_Suggested_Depth_Units_Low'] = df['Dynamic_Suggested_Depth_USD_Low'] / df['price_usd']
+    df['Dynamic_Suggested_Depth_Units_High'] = df['Dynamic_Suggested_Depth_USD_High'] / df['price_usd']
 
     # 兼容性列：将数量下/上限拼接为一个可读区间字符串
     df['Suggested_Depth_Range_Units'] = df.apply(
-        lambda r: f"{r['Dynamic_Suggested_Depth_Units_Low']:.6f}-{r['Dynamic_Suggested_Depth_Units_High']:.6f}" if pd.notnull(r['price']) and r['price'] > 0 else '',
+        lambda r: f"{r['Dynamic_Suggested_Depth_Units_Low']:.6f}-{r['Dynamic_Suggested_Depth_Units_High']:.6f}" if pd.notnull(r['price_usd']) and r['price_usd'] > 0 else '',
         axis=1,
     )
 
     cols = [
-        'rank','name','symbol','tags','market_cap','volume_24h','price',
-        'final_liquidity_score','Depth_Tier','Suggested_Depth_Range_USD',
+        'rank','name','symbol','tags','market_cap_usd','volume_24h_usd','price_usd',
+        'final_liquidity_score','Suggested_Depth_Range_USD',
         'Static_Depth_USD_Low','Static_Depth_USD_High',
         'Volatility_Input','Adjustment_Factor',
         'Dynamic_Suggested_Depth_USD_Low','Dynamic_Suggested_Depth_USD_High',

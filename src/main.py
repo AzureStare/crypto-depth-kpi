@@ -6,7 +6,7 @@ import argparse
 import time
 from dotenv import load_dotenv
 
-from utils.data_fetcher import fetch_token_data
+from utils.data_fetcher import fetch_token_data, bulk_fetch_and_compute
 from utils.scoring import calculate_scores
 from utils.mapping import map_depth_for_dataframe
 from utils.coingecko import resolve_coin_ids_by_symbol, fetch_coin_tickers_with_depth, aggregate_two_percent_depth_usd
@@ -40,6 +40,13 @@ def main():
     parser.add_argument('--max_cg_assets', type=int, default=60, help='最多从前 N 个资产拉取 CG 深度以避免过多请求')
     parser.add_argument('--cg_request_interval', type=float, default=0.0, help='每个 CG 请求之间的最小间隔秒数（限流）')
     parser.add_argument('--stability_csv', type=str, default='', help='可选：包含 symbol,depth_stability_std 的 CSV 路径，用于稳定性分数')
+    parser.add_argument('--hist_days', type=int, default=7, help='CMC 历史深度窗口天数')
+    parser.add_argument('--hist_interval', type=str, default='daily', help='CMC 历史采样间隔 (daily/hourly ...)')
+    parser.add_argument('--use_cmc_history', action='store_true', help='启用 CMC 历史深度均值/标准差计算（内存合并，无需 CSV）')
+    parser.add_argument('--hist_cache_dir', type=str, default='.cache/cmc_history', help='CMC 历史深度缓存目录')
+    parser.add_argument('--hist_cache_ttl', type=int, default=6*3600, help='缓存有效期（秒）')
+    parser.add_argument('--hist_batch_size', type=int, default=25, help='每批处理的资产数量')
+    parser.add_argument('--hist_batch_sleep', type=float, default=1.0, help='批次间的休眠秒数')
     args = parser.parse_args()
     load_dotenv()
     api_key = os.getenv('CMC_API_KEY')
@@ -72,6 +79,33 @@ def main():
             logging.info('Merged stability CSV: %s rows with std', stab['depth_stability_std'].notnull().sum())
         except Exception as exc:
             logging.warning('Stability CSV merge skipped: %s', exc)
+
+    # 可选：在线拉取 CMC 历史深度并计算均值/标准差，直接内存合并
+    if args.use_cmc_history and not df.empty:
+        try:
+            symbols = [str(s) for s in df['symbol'].dropna().unique().tolist()]
+            hist = bulk_fetch_and_compute(
+                api_key=api_key,
+                symbols=symbols,
+                days=args.hist_days,
+                interval=args.hist_interval,
+                request_interval=0.2,
+                max_assets=None,
+                cache_dir=args.hist_cache_dir,
+                cache_ttl_seconds=args.hist_cache_ttl,
+                batch_size=args.hist_batch_size,
+                batch_sleep=args.hist_batch_sleep,
+            )
+            df['symbol'] = df['symbol'].astype(str).str.upper()
+            avg_map = {k: v.get('avg') for k, v in hist.items()}
+            std_map = {k: v.get('std') for k, v in hist.items()}
+            df['avg_depth_hist_usd'] = df['symbol'].map(avg_map)
+            df['std_depth_hist_usd'] = df['symbol'].map(std_map)
+            logging.info('CMC history merged: avg=%s std=%s non-null',
+                         int(df['avg_depth_hist_usd'].notnull().sum()),
+                         int(df['std_depth_hist_usd'].notnull().sum()))
+        except Exception as exc:
+            logging.warning('CMC history step skipped: %s', exc)
 
     if args.use_cg and not df.empty:
         # 尝试以 symbol 解析 CoinGecko coin_id，并拉取 tickers?depth=true 后聚合
@@ -116,24 +150,13 @@ def main():
         dampening_factor=args.dampen,
         cg_depth_column='cg_depth_2pct_usd' if 'cg_depth_2pct_usd' in df.columns else None,
         combine_mode=args.combine_mode,
+        hist_avg_depth_column='avg_depth_hist_usd' if 'avg_depth_hist_usd' in df.columns else None,
+        hist_std_depth_column='std_depth_hist_usd' if 'std_depth_hist_usd' in df.columns else None,
+        hist_k=0.5,
     )
     # 导出前重命名列以标注单位
-    export_df = df.copy()
-    rename_map = {
-        'price': 'price_usd',
-        'market_cap': 'market_cap_usd',
-        'volume_24h': 'volume_24h_usd',
-        'Static_Depth_USD_Low': 'static_depth_low_usd',
-        'Static_Depth_USD_High': 'static_depth_high_usd',
-        'Dynamic_Suggested_Depth_USD_Low': 'dynamic_depth_low_usd',
-        'Dynamic_Suggested_Depth_USD_High': 'dynamic_depth_high_usd',
-        'Dynamic_Suggested_Depth_Units_Low': 'dynamic_depth_low_units',
-        'Dynamic_Suggested_Depth_Units_High': 'dynamic_depth_high_units',
-    }
-    export_df = export_df.rename(columns={k: v for k, v in rename_map.items() if k in export_df.columns})
-
-    export_df.to_csv('multifactor_depth_suggestions.csv', index=False)
-    export_df.to_json('multifactor_depth_suggestions.json', orient='records', lines=False)
+    df.to_csv('multifactor_depth_suggestions.csv', index=False)
+    df.to_json('multifactor_depth_suggestions.json', orient='records', lines=False)
     logging.info('Completed: files saved at ./multifactor_depth_suggestions.csv and ./multifactor_depth_suggestions.json')
 
 if __name__ == '__main__':

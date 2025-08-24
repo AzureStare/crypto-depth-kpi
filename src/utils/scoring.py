@@ -26,11 +26,11 @@ def calculate_scores(df: pd.DataFrame) -> pd.DataFrame:
         return df
 
     df['rank'] = pd.to_numeric(df['rank'], errors='coerce')
-    df['volume_24h'] = pd.to_numeric(df['volume_24h'], errors='coerce')
+    df['volume_24h_usd'] = pd.to_numeric(df['volume_24h_usd'], errors='coerce')
 
     # 1) 市值得分
     df['market_cap_score'] = 201 - df['rank']
-    df['volume_rank'] = df['volume_24h'].rank(ascending=False, method='min')
+    df['volume_rank'] = df['volume_24h_usd'].rank(ascending=False, method='min')
     # 2) 成交量得分
     df['volume_score'] = 201 - df['volume_rank']
 
